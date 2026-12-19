@@ -1,1 +1,170 @@
-https://script.google.com/macros/s/AKfycbxmlGvPqPrpWujphiPdNOUReAynLcaEl9CkWVMhCzBPwi35RhCLeHLy6kG2EPt-yVI8bg/exec
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wedding Photo Upload</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 520px; margin: 24px auto; padding: 0 16px; color: #1f2937; }
+    .card { border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    input[type="text"], input[type="file"] { width: 100%; box-sizing: border-box; margin-bottom: 14px; }
+    input[type="text"] { padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 16px; }
+    button { width: 100%; padding: 12px 16px; border: 0; border-radius: 10px; background: #111827; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer; }
+    button.secondary { background: #4b5563; margin-top: 8px; }
+    .status { font-size: 14px; margin-top: 10px; }
+    .item { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid #f1f5f9; font-size: 14px; }
+    .badge { font-weight: 600; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <h1>Upload Wedding Photos</h1>
+  <p class="status" id="netStatus">Checking connection...</p>
+
+  <div class="card">
+    <label for="tagInput">Your name or table tag</label>
+    <input id="tagInput" type="text" placeholder="e.g. Aunt Sarah / Table 4" />
+
+    <label for="photoInput">Choose full-resolution photos</label>
+    <input id="photoInput" type="file" accept="image/*" multiple />
+
+    <button id="queueBtn" type="button">Queue & Upload</button>
+    <button id="retryBtn" class="secondary" type="button">Retry Pending Queue</button>
+    <div class="status" id="summary"></div>
+  </div>
+
+  <div class="card">
+    <strong>Upload Queue (stays in this tab if signal drops)</strong>
+    <div id="queueList"></div>
+  </div>
+
+  <script>
+    const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxmlGvPqPrpWujphiPdNOUREAynLcaEl9CkWVMhCzBPwi35RhCLEHLy6kG2EPt-yVI8bg/exec';
+
+    const DB_NAME = 'wedding_photo_queue_db';
+    const STORE = 'queue';
+    let db;
+    let flushing = false;
+
+    function openDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const d = req.result;
+          if (!d.objectStoreNames.contains(STORE)) {
+            d.createObjectStore(STORE, { keyPath: 'id', autoIncrement: true });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function txStore(mode) {
+      return db.transaction(STORE, mode).objectStore(STORE);
+    }
+
+    function addQueueItem(item) {
+      return new Promise((resolve, reject) => {
+        const req = txStore('readwrite').add(item);
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function getAllQueue() {
+      return new Promise((resolve, reject) => {
+        const req = txStore('readonly').getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function updateQueueItem(item) {
+      return new Promise((resolve, reject) => {
+        const req = txStore('readwrite').put(item);
+        req.onsuccess = () => resolve();
+        req.onerror = () => reject(req.error);
+      });
+    }
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          resolve(result.split(',')[1] || '');
+        };
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function updateNetStatus() {
+      const el = document.getElementById('netStatus');
+      el.textContent = navigator.onLine
+        ? 'Online — uploads will send automatically.'
+        : 'Offline — photos stay queued here until signal returns.';
+    }
+
+    async function renderQueue() {
+      const items = await getAllQueue();
+      const list = document.getElementById('queueList');
+      const summary = document.getElementById('summary');
+      const pending = items.filter(i => i.status !== 'done').length;
+      summary.textContent = items.length
+        ? `${pending} pending of ${items.length} queued.`
+        : 'No photos in queue.';
+
+      list.innerHTML = items.map(item => `
+        <div class="item">
+          <span>${escapeHtml(item.tag)} — ${escapeHtml(item.fileName)}</span>
+          <span class="badge">${escapeHtml(item.status)}</span>
+        </div>
+      `).join('');
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    async function enqueueFiles() {
+      const input = document.getElementById('photoInput');
+      const tag = (document.getElementById('tagInput').value || 'guest').trim();
+      const files = Array.from(input.files || []);
+      if (!files.length) return;
+
+      for (const file of files) {
+        await addQueueItem({
+          tag,
+          fileName: file.name,
+          mimeType: file.type || 'image/jpeg',
+          file,
+          status: 'queued',
+          attempts: 0,
+          createdAt: Date.now()
+        });
+      }
+      input.value = '';
+      await renderQueue();
+      flushQueue();
+    }
+
+    async function flushQueue() {
+      if (flushing || !navigator.onLine) return;
+      flushing = true;
+      try {
+        const items = await getAllQueue();
+        for (const item of items) {
+          if (item.status === 'done') continue;
+          if (!navigator.onLine) break;
+
+          item.status = 'uploading';
+          item.attempts += 1;
+          await updateQueueItem(item);
+          await renderQueue();
+
+          try {
+            const base64Data = await fileToBase64(
