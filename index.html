@@ -38,7 +38,7 @@
     <div id="queueList"></div>
   </div>
 
-  <script>
+ <script>
     const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxmlGvPqPrpWujphiPdNOUReAynLcaEl9CkWVMhCzBPwi35RhCLeHLy6kG2EPt-yVI8bg/exec';
 
     const DB_NAME = 'wedding_photo_queue_db';
@@ -107,6 +107,12 @@
         : 'Offline — photos stay queued here until signal returns.';
     }
 
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
     async function renderQueue() {
       const items = await getAllQueue();
       const list = document.getElementById('queueList');
@@ -122,12 +128,6 @@
           <span class="badge">${escapeHtml(item.status)}</span>
         </div>
       `).join('');
-    }
-
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-      }[c]));
     }
 
     async function enqueueFiles() {
@@ -167,4 +167,42 @@
           await renderQueue();
 
           try {
-            const base64Data = await fileToBase64(
+            const base64Data = await fileToBase64(item.file);
+            await fetch(APPS_SCRIPT_URL, {
+              method: 'POST',
+              mode: 'no-cors',
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: JSON.stringify({
+                tag: item.tag,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                base64Data
+              })
+            });
+            item.status = 'done';
+          } catch (err) {
+            item.status = 'queued (retry)';
+          }
+          await updateQueueItem(item);
+          await renderQueue();
+        }
+      } finally {
+        flushing = false;
+      }
+    }
+
+    async function init() {
+      updateNetStatus();
+      window.addEventListener('online', () => { updateNetStatus(); flushQueue(); });
+      window.addEventListener('offline', updateNetStatus);
+      document.getElementById('queueBtn').addEventListener('click', enqueueFiles);
+      document.getElementById('retryBtn').addEventListener('click', flushQueue);
+
+      db = await openDb();
+      await renderQueue();
+      flushQueue();
+      setInterval(() => { if (navigator.onLine) flushQueue(); }, 15000);
+    }
+
+    init();
+  </script>
